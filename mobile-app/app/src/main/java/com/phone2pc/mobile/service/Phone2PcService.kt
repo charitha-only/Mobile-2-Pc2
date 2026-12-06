@@ -313,7 +313,7 @@ class Phone2PcService : Service() {
         val wsClient = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { _, _ -> true }
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
@@ -432,10 +432,15 @@ class Phone2PcService : Service() {
 
     fun disconnect(keepServiceAlive: Boolean = false) {
         mainHandler.removeCallbacks(statusRunnable)
+        val wasConnecting = uiState.connecting && !uiState.connected
         candidateIps = emptyList()
         stopScreenCapture()
         try {
-            webSocket?.close(1000, "Client disconnected")
+            if (wasConnecting) {
+                webSocket?.cancel()
+            } else {
+                webSocket?.close(1000, "Client disconnected")
+            }
         } catch (_: Exception) {
         }
         webSocket = null
@@ -491,10 +496,20 @@ class Phone2PcService : Service() {
                 }
             }
             "touch" -> if (remoteControlAllowed) {
-                RemoteControlAccessibilityService.instance?.handleTouch(msg)
+                val svc = RemoteControlAccessibilityService.instance
+                if (svc != null) {
+                    svc.handleTouch(msg)
+                } else {
+                    updateState { copy(lastLog = "Enable Accessibility Service to allow PC touch") }
+                }
             }
             "nav" -> if (remoteControlAllowed) {
-                RemoteControlAccessibilityService.instance?.handleNav(msg.optString("action"))
+                val svc = RemoteControlAccessibilityService.instance
+                if (svc != null) {
+                    svc.handleNav(msg.optString("action"))
+                } else {
+                    updateState { copy(lastLog = "Enable Accessibility Service to use PC nav keys") }
+                }
             }
             "text_input" -> if (remoteControlAllowed) {
                 RemoteControlAccessibilityService.instance?.handleTextInput(msg)
@@ -520,6 +535,7 @@ class Phone2PcService : Service() {
                     }
                     "start" -> {
                         updateState { copy(lastLog = "PC requested screen share — tap Start Screen Share") }
+                        updateNotification("PC requested Screen Share — tap to open Phone2PC")
                     }
                 }
             }

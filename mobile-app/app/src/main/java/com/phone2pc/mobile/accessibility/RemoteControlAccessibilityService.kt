@@ -208,8 +208,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     }
                 }
                 "enter" -> {
-                    if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    if (focused != null) {
+                        val handled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        } else {
+                            false
+                        }
+                        if (!handled) {
+                            appendTextToNode(focused, "\n")
+                        }
                     }
                 }
             }

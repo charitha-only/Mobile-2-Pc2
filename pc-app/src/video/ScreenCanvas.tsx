@@ -31,14 +31,17 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
   onRequestKeyframe,
   onStats,
 }) => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
   const selectedCodecRef = useRef('avc1.42E01F');
   const waitingForKeyframeRef = useRef(true);
   const lastStreamDimRef = useRef('');
+  const lastFrameTypeRef = useRef(0);
   const frameCountRef = useRef(0);
   const lastModeRef = useRef('waiting');
   const [videoSize, setVideoSize] = useState({ width: deviceWidth || 1080, height: deviceHeight || 2400 });
+  const [boxSize, setBoxSize] = useState<{ width: number; height: number } | null>(null);
   const [ripples, setRipples] = useState<Ripple[]>([]);
 
   // Pointer gesture tracking
@@ -48,6 +51,29 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
     points: { x: number; y: number }[];
   }>({ active: false, startTime: 0, points: [] });
   const wheelLockRef = useRef(0);
+
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
+
+    const recompute = () => {
+      const availW = Math.max(120, wrapper.clientWidth - 16);
+      const availH = Math.max(120, wrapper.clientHeight - 16);
+      const ratio = videoSize.width / Math.max(1, videoSize.height);
+      let w = availW;
+      let h = w / ratio;
+      if (h > availH) {
+        h = availH;
+        w = h * ratio;
+      }
+      setBoxSize({ width: Math.floor(w), height: Math.floor(h) });
+    };
+
+    recompute();
+    const ro = new ResizeObserver(recompute);
+    ro.observe(wrapper);
+    return () => ro.disconnect();
+  }, [videoSize.width, videoSize.height]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -143,10 +169,14 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
         lastModeRef.current = 'H.264';
         const isKey = (flags & FLAG_KEYFRAME) !== 0;
         const dimKey = `${width}x${height}`;
-        if (lastStreamDimRef.current && lastStreamDimRef.current !== dimKey) {
+        if (
+          lastFrameTypeRef.current !== FRAME_H264 ||
+          (lastStreamDimRef.current && lastStreamDimRef.current !== dimKey)
+        ) {
           waitingForKeyframeRef.current = true;
           if (!isKey) onRequestKeyframe();
         }
+        lastFrameTypeRef.current = FRAME_H264;
         lastStreamDimRef.current = dimKey;
 
         const decoder = ensureH264Decoder();
@@ -171,6 +201,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
           onRequestKeyframe();
         }
       } else if (frameType === FRAME_JPEG) {
+        lastFrameTypeRef.current = FRAME_JPEG;
         lastModeRef.current = 'JPEG';
         const blob = new Blob([new Uint8Array(payload)], { type: 'image/jpeg' });
         createImageBitmap(blob)
@@ -320,11 +351,13 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
     }
   };
 
-  const aspectRatio = `${videoSize.width} / ${videoSize.height}`;
+  const bezelStyle: React.CSSProperties = boxSize
+    ? { width: `${boxSize.width}px`, height: `${boxSize.height}px` }
+    : { aspectRatio: `${videoSize.width} / ${videoSize.height}` };
 
   return (
-    <div className="phone-frame-wrapper">
-      <div className="phone-bezel" style={{ aspectRatio }}>
+    <div ref={wrapperRef} className="phone-frame-wrapper">
+      <div className="phone-bezel" style={bezelStyle}>
         <canvas
           ref={canvasRef}
           tabIndex={0}

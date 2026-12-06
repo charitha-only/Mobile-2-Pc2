@@ -148,6 +148,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         renderAccessibilityBadge(RemoteControlAccessibilityService.isEnabled())
+        if (service?.uiState?.connected == true) {
+            service?.sendStatusUpdate()
+        }
     }
 
     override fun onDestroy() {

@@ -51,6 +51,7 @@ export function App() {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [viewOnly, setViewOnly] = useState(false);
   const [showSecurityModal, setShowSecurityModal] = useState(false);
+  const [clipboardNotice, setClipboardNotice] = useState('');
 
   useEffect(() => {
     window.phone2pc.getInitialState().then((state) => {
@@ -61,8 +62,14 @@ export function App() {
 
     const unsubs = [
       window.phone2pc.onPairingUpdated(setPairing),
-      window.phone2pc.onDeviceConnected((dev) => setDevice(dev)),
-      window.phone2pc.onDeviceStatus((dev) => setDevice(dev)),
+      window.phone2pc.onDeviceConnected((dev) => {
+        setDevice(dev);
+        setPreferredMode(dev.streamMode || 'h264');
+      }),
+      window.phone2pc.onDeviceStatus((dev) => {
+        setDevice(dev);
+        if (dev.streamMode) setPreferredMode(dev.streamMode);
+      }),
       window.phone2pc.onDeviceDisconnected(() => {
         setDevice(null);
         setFps(0);
@@ -107,7 +114,11 @@ export function App() {
     const text = await window.phone2pc.readPcClipboard();
     if (text) {
       sendControl({ type: 'clipboard_set', text });
+      setClipboardNotice('Pushed PC clipboard to phone');
+    } else {
+      setClipboardNotice('PC clipboard is empty');
     }
+    setTimeout(() => setClipboardNotice(''), 2500);
   };
 
   const handleApplyStreamSettings = (mode: 'h264' | 'jpeg', maxSize: number) => {
@@ -306,65 +317,87 @@ export function App() {
                 </button>
 
                 <div className="dock-divider" />
-                <button
-                  className="btn icon-only"
-                  title="Back"
-                  onClick={() => sendControl({ type: 'nav', action: 'back' })}
-                >
-                  <ArrowLeft size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Home"
-                  onClick={() => sendControl({ type: 'nav', action: 'home' })}
-                >
-                  <Home size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Recent Apps"
-                  onClick={() => sendControl({ type: 'nav', action: 'recents' })}
-                >
-                  <Layers size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Open Notification Shade"
-                  onClick={() => sendControl({ type: 'nav', action: 'notifications' })}
-                >
-                  <Bell size={16} />
-                </button>
+                {(() => {
+                  const controlsDisabled = viewOnly || !device.accessibilityEnabled || device.remoteControlAllowed === false;
+                  const disabledHint = viewOnly
+                    ? 'View-Only Lock is active'
+                    : device.remoteControlAllowed === false
+                      ? 'Remote Control paused on Phone'
+                      : !device.accessibilityEnabled
+                        ? 'Enable Accessibility on Phone'
+                        : '';
+                  return (
+                    <>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Back'}
+                        onClick={() => sendControl({ type: 'nav', action: 'back' })}
+                      >
+                        <ArrowLeft size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Home'}
+                        onClick={() => sendControl({ type: 'nav', action: 'home' })}
+                      >
+                        <Home size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Recent Apps'}
+                        onClick={() => sendControl({ type: 'nav', action: 'recents' })}
+                      >
+                        <Layers size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Open Notification Shade'}
+                        onClick={() => sendControl({ type: 'nav', action: 'notifications' })}
+                      >
+                        <Bell size={16} />
+                      </button>
 
-                <div className="dock-divider" />
+                      <div className="dock-divider" />
 
-                <button
-                  className="btn icon-only"
-                  title="Volume Up"
-                  onClick={() => sendControl({ type: 'nav', action: 'volume_up' })}
-                >
-                  <Volume2 size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Volume Down"
-                  onClick={() => sendControl({ type: 'nav', action: 'volume_down' })}
-                >
-                  <VolumeX size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Take Screenshot on Phone"
-                  onClick={() => sendControl({ type: 'nav', action: 'screenshot' })}
-                >
-                  <Camera size={16} />
-                </button>
-                <button
-                  className="btn icon-only"
-                  title="Lock Phone Screen"
-                  onClick={() => sendControl({ type: 'nav', action: 'lock' })}
-                >
-                  <Lock size={16} />
-                </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Volume Up'}
+                        onClick={() => sendControl({ type: 'nav', action: 'volume_up' })}
+                      >
+                        <Volume2 size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Volume Down'}
+                        onClick={() => sendControl({ type: 'nav', action: 'volume_down' })}
+                      >
+                        <VolumeX size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Take Screenshot on Phone'}
+                        onClick={() => sendControl({ type: 'nav', action: 'screenshot' })}
+                      >
+                        <Camera size={16} />
+                      </button>
+                      <button
+                        className="btn icon-only"
+                        disabled={controlsDisabled}
+                        title={disabledHint || 'Lock Phone Screen'}
+                        onClick={() => sendControl({ type: 'nav', action: 'lock' })}
+                      >
+                        <Lock size={16} />
+                      </button>
+                    </>
+                  );
+                })()}
 
                 <div className="dock-divider" />
 
@@ -475,7 +508,11 @@ export function App() {
                 <Clipboard size={16} color="#22d3ee" />
                 Keyboard & Clipboard Sync
               </div>
-              <button className="btn" disabled={!device} onClick={handlePushPcClipboard}>
+              <button
+                className="btn"
+                disabled={!device || viewOnly || device.remoteControlAllowed === false}
+                onClick={handlePushPcClipboard}
+              >
                 Push Clipboard
               </button>
             </div>
@@ -483,16 +520,27 @@ export function App() {
             <form className="input-row" onSubmit={handleSendText}>
               <input
                 className="text-input"
-                placeholder={device ? 'Type text directly onto phone…' : 'Connect phone first…'}
+                placeholder={
+                  !device
+                    ? 'Connect phone first…'
+                    : viewOnly || device.remoteControlAllowed === false
+                      ? 'Remote control is paused…'
+                      : 'Type text directly onto phone…'
+                }
                 value={textDraft}
-                disabled={!device}
+                disabled={!device || viewOnly || device.remoteControlAllowed === false}
                 onChange={(e) => setTextDraft(e.target.value)}
               />
-              <button className="btn primary" type="submit" disabled={!device || !textDraft.trim()}>
+              <button
+                className="btn primary"
+                type="submit"
+                disabled={!device || viewOnly || device.remoteControlAllowed === false || !textDraft.trim()}
+              >
                 <Send size={14} />
               </button>
             </form>
 
+            {clipboardNotice && <p className="muted-note" style={{ color: '#86efac' }}>{clipboardNotice}</p>}
             {phoneClipboard && (
               <p className="muted-note">
                 Last from Phone (copied to PC): <strong>{phoneClipboard.slice(0, 120)}</strong>
