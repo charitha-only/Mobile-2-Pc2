@@ -8,6 +8,9 @@ pc-app/release/
 mobile-app/.gradle/
 mobile-app/.idea/
 mobile-app/local.properties
+mobile-app/keystore.properties
+mobile-app/**/*.jks
+mobile-app/**/*.keystore
 mobile-app/app/build/
 mobile-app/build/
 *.iml

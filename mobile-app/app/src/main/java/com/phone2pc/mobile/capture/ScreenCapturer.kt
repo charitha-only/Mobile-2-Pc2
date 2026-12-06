@@ -20,8 +20,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenCapturer(
     private val projection: MediaProjection,
-    private val screenWidth: Int,
-    private val screenHeight: Int,
+    screenWidth: Int,
+    screenHeight: Int,
     private val screenDensityDpi: Int,
     private val onEncodedPacket: (ByteArray) -> Unit,
     private val onError: (String) -> Unit
@@ -29,6 +29,12 @@ class ScreenCapturer(
     @Volatile
     var currentMode: String = "h264"
         private set
+
+    @Volatile
+    private var captureWidth: Int = screenWidth
+
+    @Volatile
+    private var captureHeight: Int = screenHeight
 
     private var maxDimension = 1080
     private var bitrate = 4_500_000
@@ -38,12 +44,23 @@ class ScreenCapturer(
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var drainThread: Thread? = null
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
     private val running = AtomicBoolean(false)
 
     private var cachedSpsPps: ByteArray? = null
     private var lastJpegMs = 0L
+
+    fun updateScreenSize(newWidth: Int, newHeight: Int) {
+        if (newWidth <= 0 || newHeight <= 0) return
+        if (newWidth == captureWidth && newHeight == captureHeight) return
+        captureWidth = newWidth
+        captureHeight = newHeight
+        if (running.get()) {
+            start(currentMode, maxDimension, bitrate, fps)
+        }
+    }
 
     fun start(mode: String = "h264", maxSize: Int = 1080, targetBitrate: Int = 4_500_000, targetFps: Int = 30) {
         stop()
@@ -53,7 +70,7 @@ class ScreenCapturer(
         fps = targetFps
         running.set(true)
 
-        val (w, h) = ProtocolCodec.computeScaledSize(screenWidth, screenHeight, maxDimension)
+        val (w, h) = ProtocolCodec.computeScaledSize(captureWidth, captureHeight, maxDimension)
 
         if (mode == "h264") {
             try {
@@ -62,7 +79,9 @@ class ScreenCapturer(
             } catch (e: Exception) {
                 onError("H.264 failed (${e.message}), switching to JPEG fallback")
                 currentMode = "jpeg"
+                running.set(false)
                 cleanupResources()
+                running.set(true)
             }
         }
         startJpeg(w, h)
@@ -145,6 +164,7 @@ class ScreenCapturer(
                 }
             }
         }, "Phone2PC-H264-Drain")
+        drainThread = thread
         thread.start()
     }
 
@@ -162,7 +182,12 @@ class ScreenCapturer(
 
         reader.setOnImageAvailableListener({ r ->
             if (!running.get()) return@setOnImageAvailableListener
-            val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val image = try {
+                r.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return@setOnImageAvailableListener
+
             try {
                 val now = System.currentTimeMillis()
                 if (now - lastJpegMs < minIntervalMs) return@setOnImageAvailableListener
@@ -174,6 +199,7 @@ class ScreenCapturer(
                 val rowPadding = rowStride - pixelStride * width
                 val bitmapWidth = width + rowPadding / pixelStride
 
+                plane.buffer.rewind()
                 val rawBitmap = Bitmap.createBitmap(bitmapWidth, height, Bitmap.Config.ARGB_8888)
                 rawBitmap.copyPixelsFromBuffer(plane.buffer)
 
@@ -196,9 +222,12 @@ class ScreenCapturer(
                     jpegStream.toByteArray()
                 )
                 onEncodedPacket(packet)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             } finally {
-                image.close()
+                try {
+                    image.close()
+                } catch (_: Throwable) {
+                }
             }
         }, handler)
 
@@ -227,6 +256,11 @@ class ScreenCapturer(
 
     fun stop() {
         running.set(false)
+        try {
+            drainThread?.join(500)
+        } catch (_: InterruptedException) {
+        }
+        drainThread = null
         cleanupResources()
     }
 

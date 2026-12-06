@@ -19,7 +19,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.phone2pc.mobile.accessibility.RemoteControlAccessibilityService
@@ -37,7 +39,13 @@ class MainActivity : AppCompatActivity() {
     private var service: Phone2PcService? = null
     private var isBound = false
     private val bgExecutor = Executors.newSingleThreadExecutor()
-    private var pendingSharedUris = mutableListOf<Uri>()
+    private val pendingSharedUris = mutableListOf<Uri>()
+
+    private var pendingIps: List<String>? = null
+    private var pendingPort: Int = ProtocolConstants.DEFAULT_PORT
+    private var pendingPin: String = ""
+    private var pendingCertSha256: String = ""
+    private var selectedCertSha256: String = ""
 
     private val prefs by lazy { getSharedPreferences("phone2pc_prefs", Context.MODE_PRIVATE) }
 
@@ -48,6 +56,7 @@ class MainActivity : AppCompatActivity() {
             isBound = true
             svc.onStateChanged = { state -> renderState(state) }
             renderState(svc.uiState)
+            flushPendingConnect()
             flushPendingSharedUris()
         }
 
@@ -60,6 +69,15 @@ class MainActivity : AppCompatActivity() {
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                launchQrScanner()
+            } else {
+                Toast.makeText(this, "Camera permission is required to scan the QR code", Toast.LENGTH_SHORT).show()
+            }
+        }
+
     private val qrScannerLauncher =
         registerForActivityResult(ScanContract()) { result ->
             val contents = result.contents ?: return@registerForActivityResult
@@ -71,7 +89,8 @@ class MainActivity : AppCompatActivity() {
             binding.etIp.setText(target.ips.first())
             binding.etPort.setText(target.port.toString())
             binding.etPin.setText(target.pin)
-            connectUsingInputs()
+            selectedCertSha256 = target.certSha256
+            connectWithTargets(target.ips, target.port, target.pin, target.certSha256)
         }
 
     private val screenCaptureLauncher =
@@ -135,13 +154,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupClicks() {
         binding.btnScanQr.setOnClickListener {
-            val options = ScanOptions().apply {
-                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt("Scan the QR code on Phone2PC Desktop")
-                setBeepEnabled(false)
-                setOrientationLocked(true)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                launchQrScanner()
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             }
-            qrScannerLauncher.launch(options)
         }
 
         binding.btnDiscoverPc.setOnClickListener {
@@ -160,6 +179,7 @@ class MainActivity : AppCompatActivity() {
                                 setOnClickListener {
                                     binding.etIp.setText(pc.ips.first())
                                     binding.etPort.setText(pc.port.toString())
+                                    selectedCertSha256 = pc.certSha256
                                     binding.etPin.requestFocus()
                                 }
                             }
@@ -171,8 +191,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnConnectToggle.setOnClickListener {
-            val svc = service ?: return@setOnClickListener
-            if (svc.uiState.connected || svc.uiState.connecting) {
+            val svc = service
+            if (svc != null && (svc.uiState.connected || svc.uiState.connecting)) {
                 svc.disconnect(keepServiceAlive = true)
             } else {
                 connectUsingInputs()
@@ -190,7 +210,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnEnableAccessibility.setOnClickListener {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            if (RemoteControlAccessibilityService.isEnabled()) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } else {
+                showAccessibilityDisclosureDialog()
+            }
         }
 
         binding.btnSendFiles.setOnClickListener {
@@ -209,6 +233,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showAccessibilityDisclosureDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Remote Touch Control Disclosure")
+            .setMessage(
+                "Phone2PC uses Android's AccessibilityService API solely so your paired PC (over encrypted local Wi-Fi) can perform taps, swipes, navigation actions (Back/Home/Recents), and text input when you interact with your mirrored screen.\n\n" +
+                    "No screen content, passwords, or keystrokes are ever sent outside your local Wi-Fi network or stored."
+            )
+            .setPositiveButton("Open Settings") { _, _ ->
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan the QR code on Phone2PC Desktop")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrScannerLauncher.launch(options)
+    }
+
     private fun connectUsingInputs() {
         val ip = binding.etIp.text?.toString()?.trim().orEmpty()
         val port = binding.etPort.text?.toString()?.trim()?.toIntOrNull() ?: ProtocolConstants.DEFAULT_PORT
@@ -218,21 +266,48 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Enter valid PC IP and 6-digit PIN", Toast.LENGTH_SHORT).show()
             return
         }
+        connectWithTargets(listOf(ip), port, pin, selectedCertSha256)
+    }
 
-        prefs.edit().putString("last_ip", ip).putInt("last_port", port).apply()
+    private fun connectWithTargets(ips: List<String>, port: Int, pin: String, certSha256: String) {
+        prefs.edit().putString("last_ip", ips.first()).putInt("last_port", port).apply()
         val svcIntent = Intent(this, Phone2PcService::class.java)
         ContextCompat.startForegroundService(this, svcIntent)
-        service?.connect(ip, port, pin)
+
+        val svc = service
+        if (svc != null) {
+            svc.connect(ips, port, pin, certSha256)
+        } else {
+            pendingIps = ips
+            pendingPort = port
+            pendingPin = pin
+            pendingCertSha256 = certSha256
+        }
+    }
+
+    private fun flushPendingConnect() {
+        val ips = pendingIps ?: return
+        val svc = service ?: return
+        pendingIps = null
+        svc.connect(ips, pendingPort, pendingPin, pendingCertSha256)
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.action == Intent.ACTION_SEND) {
-            @Suppress("DEPRECATION")
-            val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            if (uri != null) {
-                pendingSharedUris.add(uri)
-                flushPendingSharedUris()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                if (uri != null) {
+                    pendingSharedUris.add(uri)
+                    flushPendingSharedUris()
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                if (!uris.isNullOrEmpty()) {
+                    pendingSharedUris.addAll(uris)
+                    flushPendingSharedUris()
+                }
             }
         }
     }

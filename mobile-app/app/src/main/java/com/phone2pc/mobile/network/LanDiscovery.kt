@@ -10,7 +10,8 @@ import java.net.NetworkInterface
 data class DiscoveredPc(
     val name: String,
     val ips: List<String>,
-    val port: Int
+    val port: Int,
+    val certSha256: String = ""
 )
 
 object LanDiscovery {
@@ -44,6 +45,7 @@ object LanDiscovery {
                     if (json.optString("type") == "pc_beacon") {
                         val name = json.optString("name", "PC")
                         val port = json.optInt("port", ProtocolConstants.DEFAULT_PORT)
+                        val certSha256 = json.optString("certSha256", "").trim().lowercase()
                         val ipsArr = json.optJSONArray("ips")
                         val ips = mutableListOf<String>()
                         val senderIp = pkt.address?.hostAddress
@@ -55,11 +57,10 @@ object LanDiscovery {
                             }
                         }
                         if (ips.isNotEmpty()) {
-                            found["$name:$port"] = DiscoveredPc(name, ips, port)
+                            found["$name:$port"] = DiscoveredPc(name, ips, port, certSha256)
                         }
                     }
                 } catch (_: Exception) {
-                    // socket timeout slice, loop until deadline
                 }
             }
         } catch (_: Exception) {

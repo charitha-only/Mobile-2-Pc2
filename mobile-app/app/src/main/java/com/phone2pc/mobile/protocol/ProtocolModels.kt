@@ -20,7 +20,8 @@ data class PairingTarget(
     val name: String,
     val ips: List<String>,
     val port: Int,
-    val pin: String
+    val pin: String,
+    val certSha256: String = ""
 )
 
 object ProtocolCodec {
@@ -56,7 +57,8 @@ object ProtocolCodec {
             val port = json.optInt("port", ProtocolConstants.DEFAULT_PORT)
             val pin = json.optString("pin", "").trim()
             val name = json.optString("name", "PC")
-            if (ips.isEmpty() || pin.isEmpty()) null else PairingTarget(name, ips, port, pin)
+            val certSha256 = json.optString("certSha256", "").trim().lowercase()
+            if (ips.isEmpty() || pin.isEmpty()) null else PairingTarget(name, ips, port, pin, certSha256)
         } catch (_: Exception) {
             null
         }

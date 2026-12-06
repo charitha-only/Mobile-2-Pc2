@@ -3,6 +3,7 @@ export interface PairingInfo {
   ips: string[];
   port: number;
   pin: string;
+  certSha256?: string;
   qrPayload: string;
   qrDataUrl?: string;
 }

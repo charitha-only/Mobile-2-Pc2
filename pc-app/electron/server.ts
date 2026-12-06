@@ -3,9 +3,11 @@ import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { URL } from 'node:url';
+import { generate as generateSelfSigned } from 'selfsigned';
 import { WebSocket, WebSocketServer } from 'ws';
 
 export interface DeviceInfo {
@@ -37,6 +39,7 @@ export interface ServerConfig {
   port?: number;
   discoveryPort?: number;
   downloadDir: string;
+  certDir?: string;
   onVideoFrame?: (frame: Buffer) => void;
 }
 
@@ -47,6 +50,12 @@ interface OutgoingFile {
   fileSize: number;
 }
 
+interface TlsBundle {
+  key: string;
+  cert: string;
+  sha256: string;
+}
+
 export function getLocalIPv4Addresses(): string[] {
   const interfaces = os.networkInterfaces();
   const candidates: { address: string; priority: number }[] = [];
@@ -54,7 +63,6 @@ export function getLocalIPv4Addresses(): string[] {
   for (const [name, addrs] of Object.entries(interfaces)) {
     if (!addrs) continue;
     const lower = name.toLowerCase();
-    // Deprioritize virtual adapters (WSL, Hyper-V, VirtualBox, VMware, Docker)
     const isVirtual =
       lower.includes('virtual') ||
       lower.includes('vethernet') ||
@@ -62,11 +70,18 @@ export function getLocalIPv4Addresses(): string[] {
       lower.includes('vmware') ||
       lower.includes('vbox') ||
       lower.includes('docker') ||
-      lower.includes('loopback');
+      lower.includes('loopback') ||
+      lower.includes('tailscale') ||
+      lower.includes('zerotier') ||
+      lower.includes('hamachi') ||
+      lower.includes('radmin') ||
+      lower.includes('wireguard') ||
+      lower.includes('tun') ||
+      lower.includes('tap');
 
     for (const addr of addrs) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
-      if (addr.address.startsWith('169.254.')) continue; // link-local
+      if (addr.address.startsWith('169.254.')) continue;
       let priority = isVirtual ? 3 : 1;
       if (!isVirtual && (lower.includes('wi-fi') || lower.includes('wlan') || lower.includes('ethernet'))) {
         priority = 0;
@@ -98,27 +113,39 @@ export function resolveUniqueFilePath(dir: string, fileName: string): string {
   return candidate;
 }
 
+function computeCertSha256(certPem: string): string {
+  const x509 = new crypto.X509Certificate(certPem);
+  return x509.fingerprint256.replace(/:/g, '').toLowerCase();
+}
+
 export class Phone2PcServer extends EventEmitter {
-  private httpServer: http.Server | null = null;
+  private httpsServer: https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private udpSocket: dgram.Socket | null = null;
 
   private port: number;
   private discoveryPort: number;
   private downloadDir: string;
+  private certDir?: string;
   private onVideoFrame?: (frame: Buffer) => void;
 
   private pin: string;
+  private tlsBundle: TlsBundle | null = null;
   private sessionToken: string | null = null;
   private activeSocket: WebSocket | null = null;
   private connectedDevice: DeviceInfo | null = null;
   private outgoingFiles = new Map<string, OutgoingFile>();
+
+  // PIN brute-force protection
+  private failedPinAttempts = 0;
+  private pinLockedUntil = 0;
 
   constructor(config: ServerConfig) {
     super();
     this.port = config.port ?? 45678;
     this.discoveryPort = config.discoveryPort ?? 45679;
     this.downloadDir = config.downloadDir;
+    this.certDir = config.certDir;
     this.onVideoFrame = config.onVideoFrame;
     this.pin = this.generatePin();
   }
@@ -133,6 +160,8 @@ export class Phone2PcServer extends EventEmitter {
 
   public regeneratePin(): string {
     this.pin = this.generatePin();
+    this.failedPinAttempts = 0;
+    this.pinLockedUntil = 0;
     this.emit('pairing_updated', this.getPairingInfo());
     return this.pin;
   }
@@ -150,44 +179,115 @@ export class Phone2PcServer extends EventEmitter {
     return this.port;
   }
 
+  public getCertSha256(): string {
+    return this.tlsBundle?.sha256 ?? '';
+  }
+
   public getConnectedDevice(): DeviceInfo | null {
     return this.connectedDevice;
   }
 
   public getPairingInfo() {
     const ips = getLocalIPv4Addresses();
+    const certSha256 = this.tlsBundle?.sha256 ?? '';
     return {
       name: os.hostname(),
       ips,
       port: this.port,
       pin: this.pin,
+      certSha256,
       qrPayload: JSON.stringify({
-        v: 1,
+        v: 2,
         name: os.hostname(),
         ips,
         port: this.port,
         pin: this.pin,
+        certSha256,
       }),
     };
   }
 
+  private async ensureTlsCertificate(): Promise<TlsBundle> {
+    if (this.certDir) {
+      fs.mkdirSync(this.certDir, { recursive: true });
+      const keyPath = path.join(this.certDir, 'server.key.pem');
+      const certPath = path.join(this.certDir, 'server.cert.pem');
+      if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+        try {
+          const key = fs.readFileSync(keyPath, 'utf8');
+          const cert = fs.readFileSync(certPath, 'utf8');
+          const x509 = new crypto.X509Certificate(cert);
+          const validTo = Date.parse(x509.validTo);
+          if (!Number.isNaN(validTo) && validTo > Date.now() + 7 * 24 * 3600 * 1000) {
+            return { key, cert, sha256: computeCertSha256(cert) };
+          }
+        } catch {
+          // Regenerate invalid/expired cert
+        }
+      }
+    }
+
+    const ips = getLocalIPv4Addresses();
+    const altNames: { type: 2 | 7; value?: string; ip?: string }[] = [
+      { type: 2, value: 'localhost' },
+      { type: 2, value: os.hostname() },
+      { type: 7, ip: '127.0.0.1' },
+    ];
+    for (const ip of ips) {
+      altNames.push({ type: 7, ip });
+    }
+
+    const generated = await generateSelfSigned(
+      [
+        { name: 'commonName', value: `Phone2PC-${os.hostname()}` },
+        { name: 'organizationName', value: 'Phone2PC Local TLS' },
+      ],
+      {
+        keySize: 2048,
+        algorithm: 'sha256',
+        notAfterDate: new Date(Date.now() + 3650 * 24 * 3600 * 1000),
+        extensions: [
+          { name: 'basicConstraints', cA: false },
+          { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+          { name: 'extKeyUsage', serverAuth: true },
+          { name: 'subjectAltName', altNames },
+        ],
+      }
+    );
+
+    const sha256 = computeCertSha256(generated.cert);
+    if (this.certDir) {
+      fs.writeFileSync(path.join(this.certDir, 'server.key.pem'), generated.private, { mode: 0o600 });
+      fs.writeFileSync(path.join(this.certDir, 'server.cert.pem'), generated.cert, { mode: 0o644 });
+    }
+
+    return { key: generated.private, cert: generated.cert, sha256 };
+  }
+
   public async start(): Promise<void> {
     fs.mkdirSync(this.downloadDir, { recursive: true });
+    this.tlsBundle = await this.ensureTlsCertificate();
 
-    this.httpServer = http.createServer((req, res) => {
-      this.handleHttpRequest(req, res).catch((err) => {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Server error' }));
-        }
-      });
-    });
+    this.httpsServer = https.createServer(
+      {
+        key: this.tlsBundle.key,
+        cert: this.tlsBundle.cert,
+      },
+      (req, res) => {
+        this.handleHttpRequest(req, res).catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Server error' }));
+          }
+        });
+      }
+    );
 
-    this.wss = new WebSocketServer({ server: this.httpServer, path: '/ws', maxPayload: 32 * 1024 * 1024 });
+    this.wss = new WebSocketServer({ server: this.httpsServer, path: '/ws', maxPayload: 32 * 1024 * 1024 });
     this.wss.on('connection', (ws, req) => this.handleWsConnection(ws, req));
 
     await new Promise<void>((resolve, reject) => {
-      const server = this.httpServer!;
+      const server = this.httpsServer!;
       server.once('error', reject);
       server.listen(this.port, '0.0.0.0', () => {
         server.off('error', reject);
@@ -208,7 +308,6 @@ export class Phone2PcServer extends EventEmitter {
     return new Promise((resolve) => {
       const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       sock.on('error', (err) => {
-        // Non-fatal if another instance holds discovery port; QR/IP still works
         this.emit('log', `UDP discovery notice: ${err.message}`);
         try {
           sock.close();
@@ -227,6 +326,7 @@ export class Phone2PcServer extends EventEmitter {
             name: os.hostname(),
             ips: getLocalIPv4Addresses(),
             port: this.port,
+            certSha256: this.tlsBundle?.sha256 ?? '',
             requiresPin: true,
           });
           const buf = Buffer.from(beacon, 'utf8');
@@ -270,12 +370,19 @@ export class Phone2PcServer extends EventEmitter {
       this.wss = null;
     }
 
-    if (this.httpServer) {
+    if (this.httpsServer) {
       await new Promise<void>((resolve) => {
-        this.httpServer!.close(() => resolve());
+        this.httpsServer!.close(() => resolve());
       });
-      this.httpServer = null;
+      this.httpsServer = null;
     }
+  }
+
+  private verifyPinConstantTime(supplied: string): boolean {
+    const a = Buffer.from(supplied.padEnd(6, '\0'), 'utf8');
+    const b = Buffer.from(this.pin, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   }
 
   private handleWsConnection(ws: WebSocket, req: http.IncomingMessage): void {
@@ -305,16 +412,28 @@ export class Phone2PcServer extends EventEmitter {
 
       if (!authenticated) {
         if (msg.type === 'hello') {
-          if (String(msg.pin ?? '') !== this.pin) {
+          if (Date.now() < this.pinLockedUntil) {
+            ws.send(JSON.stringify({ type: 'hello_ack', ok: false, reason: 'Too many invalid PIN attempts. Wait 15s.' }));
+            ws.close(4003, 'PIN locked');
+            return;
+          }
+
+          const suppliedPin = String(msg.pin ?? '').trim();
+          if (!this.verifyPinConstantTime(suppliedPin)) {
+            this.failedPinAttempts += 1;
+            if (this.failedPinAttempts >= 5) {
+              this.pinLockedUntil = Date.now() + 15_000;
+              this.failedPinAttempts = 0;
+            }
             ws.send(JSON.stringify({ type: 'hello_ack', ok: false, reason: 'Invalid pairing PIN' }));
             ws.close(4003, 'Invalid PIN');
             return;
           }
 
+          this.failedPinAttempts = 0;
           clearTimeout(authTimeout);
           authenticated = true;
 
-          // Replace any stale active socket
           if (this.activeSocket && this.activeSocket !== ws && this.activeSocket.readyState === WebSocket.OPEN) {
             this.activeSocket.close(1000, 'Replaced by new connection');
           }
@@ -348,7 +467,6 @@ export class Phone2PcServer extends EventEmitter {
         return;
       }
 
-      // Authenticated control messages from phone
       switch (msg.type) {
         case 'status': {
           if (this.connectedDevice) {
@@ -463,17 +581,25 @@ export class Phone2PcServer extends EventEmitter {
     return initial;
   }
 
+  private verifyToken(token: string | null): boolean {
+    if (!this.sessionToken || !token) return false;
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(this.sessionToken, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const parsed = new URL(req.url || '/', `https://${req.headers.host || 'localhost'}`);
 
     if (req.method === 'GET' && parsed.pathname === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, name: os.hostname(), port: this.port }));
+      res.end(JSON.stringify({ ok: true, name: os.hostname(), port: this.port, tls: true }));
       return;
     }
 
     const token = parsed.searchParams.get('token');
-    if (!this.sessionToken || token !== this.sessionToken) {
+    if (!this.verifyToken(token)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
       return;
@@ -532,6 +658,11 @@ export class Phone2PcServer extends EventEmitter {
         }
       });
 
+      req.on('aborted', () => {
+        writeStream.destroy();
+        reject(new Error('Upload aborted by client'));
+      });
+
       req.on('error', (err) => {
         writeStream.destroy();
         reject(err);
@@ -541,6 +672,11 @@ export class Phone2PcServer extends EventEmitter {
       writeStream.on('finish', resolve);
       req.pipe(writeStream);
     }).catch((err) => {
+      try {
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+      } catch {
+        // ignore cleanup error
+      }
       this.emit('transfer_progress', {
         transferId,
         direction: 'phone_to_pc',

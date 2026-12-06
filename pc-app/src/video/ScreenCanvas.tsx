@@ -31,7 +31,9 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
+  const decoderConfiguringRef = useRef(false);
   const waitingForKeyframeRef = useRef(true);
+  const lastStreamDimRef = useRef('');
   const frameCountRef = useRef(0);
   const lastModeRef = useRef('waiting');
   const [videoSize, setVideoSize] = useState({ width: deviceWidth || 1080, height: deviceHeight || 2400 });
@@ -59,13 +61,31 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const pickBestCodec = async () => {
+      const candidates = ['avc1.42E028', 'avc1.420028', 'avc1.4D4028', 'avc1.42E01F'];
+      for (const codec of candidates) {
+        try {
+          const support = await VideoDecoder.isConfigSupported({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          if (support.supported) return codec;
+        } catch {
+          // try next codec profile
+        }
+      }
+      return 'avc1.42E01F';
+    };
+
     const ensureH264Decoder = () => {
       if (decoderRef.current && decoderRef.current.state === 'configured') {
         return decoderRef.current;
       }
-      if (typeof VideoDecoder === 'undefined') {
+      if (typeof VideoDecoder === 'undefined' || decoderConfiguringRef.current) {
         return null;
       }
+      decoderConfiguringRef.current = true;
       if (decoderRef.current && decoderRef.current.state !== 'closed') {
         try {
           decoderRef.current.close();
@@ -91,14 +111,23 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
           onRequestKeyframe();
         },
       });
-      decoder.configure({
-        codec: 'avc1.42E01F',
-        optimizeForLatency: true,
-        hardwareAcceleration: 'prefer-hardware',
-      });
       decoderRef.current = decoder;
       waitingForKeyframeRef.current = true;
-      return decoder;
+
+      pickBestCodec()
+        .then((codec) => {
+          if (decoder.state === 'closed') return;
+          decoder.configure({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware',
+          });
+        })
+        .finally(() => {
+          decoderConfiguringRef.current = false;
+        });
+
+      return decoder.state === 'configured' ? decoder : null;
     };
 
     const unsubscribe = window.phone2pc.onVideoFrame((rawFrame) => {
@@ -116,6 +145,13 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
       if (frameType === FRAME_H264) {
         lastModeRef.current = 'H.264';
         const isKey = (flags & FLAG_KEYFRAME) !== 0;
+        const dimKey = `${width}x${height}`;
+        if (lastStreamDimRef.current && lastStreamDimRef.current !== dimKey) {
+          waitingForKeyframeRef.current = true;
+          if (!isKey) onRequestKeyframe();
+        }
+        lastStreamDimRef.current = dimKey;
+
         const decoder = ensureH264Decoder();
         if (!decoder) return;
 

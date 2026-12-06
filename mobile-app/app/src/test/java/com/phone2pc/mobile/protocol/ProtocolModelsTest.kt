@@ -45,14 +45,15 @@ class ProtocolModelsTest {
     }
 
     @Test
-    fun parseQrPairingPayload_parsesValidJsonAndRejectsInvalid() {
-        val raw = """{"v":1,"name":"WORKSTATION","ips":["192.168.1.25"],"port":45678,"pin":"654321"}"""
+    fun parseQrPairingPayload_parsesValidJsonWithCertFingerprintAndRejectsInvalid() {
+        val raw = """{"v":2,"name":"WORKSTATION","ips":["192.168.1.25"],"port":45678,"pin":"654321","certSha256":"AbCdEf0123"}"""
         val parsed = ProtocolCodec.parseQrPairingPayload(raw)
         assertNotNull(parsed)
         assertEquals("WORKSTATION", parsed!!.name)
         assertEquals(listOf("192.168.1.25"), parsed.ips)
         assertEquals(45678, parsed.port)
         assertEquals("654321", parsed.pin)
+        assertEquals("abcdef0123", parsed.certSha256)
 
         assertNull(ProtocolCodec.parseQrPairingPayload("""{"ips":[]}"""))
         assertNull(ProtocolCodec.parseQrPairingPayload("not-json"))

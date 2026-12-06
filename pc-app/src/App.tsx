@@ -227,7 +227,7 @@ export function App() {
                     <div className="meta-value">{pairing?.port ?? 45678}</div>
                   </div>
                   <div className="meta-box" style={{ gridColumn: '1 / -1' }}>
-                    <div className="meta-label">Pairing PIN</div>
+                    <div className="meta-label">Pairing PIN (TLS Encrypted · {pairing?.certSha256 ? pairing.certSha256.slice(0, 12).toUpperCase() : 'INIT'})</div>
                     <div className="pin-row">
                       <span className="meta-value pin-digits">{pairing?.pin || '------'}</span>
                       <button className="btn" onClick={() => window.phone2pc.regeneratePin()}>

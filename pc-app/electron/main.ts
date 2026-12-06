@@ -60,10 +60,12 @@ function createWindow() {
 
 async function initServer() {
   const defaultDownloadDir = path.join(app.getPath('downloads'), 'Phone2PC');
+  const certDir = path.join(app.getPath('userData'), 'certs');
   server = new Phone2PcServer({
     port: 45678,
     discoveryPort: 45679,
     downloadDir: defaultDownloadDir,
+    certDir,
     onVideoFrame: (frame) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('video-frame', new Uint8Array(frame));
@@ -182,7 +184,16 @@ function registerIpcHandlers() {
 
 app.whenReady().then(async () => {
   registerIpcHandlers();
-  await initServer();
+  try {
+    await initServer();
+  } catch (err) {
+    dialog.showErrorBox(
+      'Phone2PC Server Error',
+      `Could not start LAN server on port 45678.\n\n${err instanceof Error ? err.message : String(err)}`
+    );
+    app.quit();
+    return;
+  }
   createWindow();
 
   app.on('activate', () => {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -10,13 +11,41 @@ function createTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'phone2pc-test-'));
 }
 
-test('Phone2PcServer rejects invalid PIN and accepts valid PIN + file upload/download + video frames', async (t) => {
+function httpsRequest(urlString, options = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      urlString,
+      {
+        method: options.method || 'GET',
+        rejectUnauthorized: false,
+        headers: options.headers || {},
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode,
+            body: Buffer.concat(chunks),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+test('Phone2PcServer enforces TLS + PIN auth, rejects invalid PIN, forwards video frames, and transfers files', async (t) => {
   const downloadDir = createTempDir();
+  const certDir = createTempDir();
   const receivedFrames = [];
   const server = new Phone2PcServer({
     port: 0,
     discoveryPort: 0,
     downloadDir,
+    certDir,
     onVideoFrame: (buf) => receivedFrames.push(Buffer.from(buf)),
   });
 
@@ -24,15 +53,17 @@ test('Phone2PcServer rejects invalid PIN and accepts valid PIN + file upload/dow
   t.after(async () => {
     await server.stop();
     fs.rmSync(downloadDir, { recursive: true, force: true });
+    fs.rmSync(certDir, { recursive: true, force: true });
   });
 
   const port = server.getPort();
   const pin = server.getPin();
   assert.match(pin, /^\d{6}$/);
+  assert.match(server.getCertSha256(), /^[0-9a-f]{64}$/);
 
   // 1. Invalid PIN should fail authentication
   await new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, { rejectUnauthorized: false });
     ws.on('open', () => {
       ws.send(JSON.stringify({ type: 'hello', pin: '000000', deviceName: 'BadPhone' }));
     });
@@ -48,8 +79,8 @@ test('Phone2PcServer rejects invalid PIN and accepts valid PIN + file upload/dow
     ws.on('error', reject);
   });
 
-  // 2. Valid PIN connects, receives sessionToken, forwards video frames, uploads & downloads files
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  // 2. Valid PIN connects over WSS, receives sessionToken, forwards video frames, uploads & downloads over HTTPS
+  const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, { rejectUnauthorized: false });
   const ack = await new Promise((resolve, reject) => {
     ws.on('open', () => {
       ws.send(
@@ -83,23 +114,23 @@ test('Phone2PcServer rejects invalid PIN and accepts valid PIN + file upload/dow
   assert.equal(receivedFrames.length, 1);
   assert.deepEqual(receivedFrames[0], mockFrame);
 
-  // 4. Phone -> PC upload over HTTP
-  const uploadPayload = Buffer.from('Hello from Android Phone2PC!');
-  const uploadRes = await fetch(
-    `http://127.0.0.1:${port}/api/files/upload?token=${ack.sessionToken}&name=hello.txt&size=${uploadPayload.length}`,
+  // 4. Phone -> PC upload over HTTPS
+  const uploadPayload = Buffer.from('Hello from TLS Phone2PC!');
+  const uploadRes = await httpsRequest(
+    `https://127.0.0.1:${port}/api/files/upload?token=${ack.sessionToken}&name=hello.txt&size=${uploadPayload.length}`,
     {
       method: 'POST',
       body: uploadPayload,
     }
   );
   assert.equal(uploadRes.status, 200);
-  const uploadJson = await uploadRes.json();
+  const uploadJson = JSON.parse(uploadRes.body.toString('utf8'));
   assert.equal(uploadJson.ok, true);
-  assert.equal(fs.readFileSync(uploadJson.savedPath, 'utf8'), 'Hello from Android Phone2PC!');
+  assert.equal(fs.readFileSync(uploadJson.savedPath, 'utf8'), 'Hello from TLS Phone2PC!');
 
-  // 5. PC -> Phone download over HTTP
+  // 5. PC -> Phone download over HTTPS
   const srcFile = path.join(downloadDir, 'sample-from-pc.bin');
-  fs.writeFileSync(srcFile, 'PC-TO-PHONE-CONTENT');
+  fs.writeFileSync(srcFile, 'PC-TO-PHONE-TLS-CONTENT');
 
   const incomingPromise = new Promise((resolve) => {
     ws.once('message', (data) => resolve(JSON.parse(data.toString())));
@@ -111,10 +142,9 @@ test('Phone2PcServer rejects invalid PIN and accepts valid PIN + file upload/dow
   assert.equal(incomingMsg.type, 'file_incoming');
   assert.equal(incomingMsg.fileName, 'sample-from-pc.bin');
 
-  const dlRes = await fetch(`http://127.0.0.1:${port}${incomingMsg.downloadPath}`);
+  const dlRes = await httpsRequest(`https://127.0.0.1:${port}${incomingMsg.downloadPath}`);
   assert.equal(dlRes.status, 200);
-  const dlText = await dlRes.text();
-  assert.equal(dlText, 'PC-TO-PHONE-CONTENT');
+  assert.equal(dlRes.body.toString('utf8'), 'PC-TO-PHONE-TLS-CONTENT');
 
   ws.close();
 });

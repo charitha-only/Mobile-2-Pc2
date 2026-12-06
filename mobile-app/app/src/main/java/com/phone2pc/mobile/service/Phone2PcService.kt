@@ -1,6 +1,5 @@
 package com.phone2pc.mobile.service
 
-import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +9,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -42,9 +42,16 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 data class ServiceUiState(
     val connected: Boolean = false,
@@ -64,31 +71,36 @@ class Phone2PcService : Service() {
     companion object {
         private const val CHANNEL_ID = "phone2pc_session"
         private const val NOTIF_ID = 1001
+        private const val ACTION_DISCONNECT = "com.phone2pc.mobile.ACTION_DISCONNECT"
     }
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool()
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
-        .build()
-
+    private var activeHttpClient: OkHttpClient? = null
+    private var fileTransferClient: OkHttpClient? = null
     private var webSocket: WebSocket? = null
     private var mediaProjection: MediaProjection? = null
     private var screenCapturer: ScreenCapturer? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
 
+    private var candidateIps: List<String> = emptyList()
+    private var candidateIpIndex = 0
     private var activeIp: String = ""
     private var activePort: Int = 45678
     private var activePin: String = ""
+    private var expectedCertSha256: String = ""
+    @Volatile
+    private var pinnedSessionSha256: String = ""
+
     private var sessionToken: String = ""
     private var preferredMode = "h264"
     private var preferredMaxSize = 1080
     private var preferredBitrate = 4_500_000
     private var preferredFps = 30
+    private var lastKnownWidth = 0
+    private var lastKnownHeight = 0
 
     @Volatile
     var uiState = ServiceUiState()
@@ -110,24 +122,56 @@ class Phone2PcService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerDisplayRotationListener()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            disconnect(keepServiceAlive = false)
+            return START_NOT_STICKY
+        }
         startForegroundWithType(hasProjection = mediaProjection != null)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        disconnect()
+        unregisterDisplayRotationListener()
+        disconnect(keepServiceAlive = true)
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
+    private fun registerDisplayRotationListener() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (mediaProjection == null || screenCapturer == null) return
+                val (w, h, _) = getScreenMetrics()
+                if (w != lastKnownWidth || h != lastKnownHeight) {
+                    lastKnownWidth = w
+                    lastKnownHeight = h
+                    screenCapturer?.updateScreenSize(w, h)
+                    sendStatusUpdate()
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, mainHandler)
+    }
+
+    private fun unregisterDisplayRotationListener() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        displayListener?.let { dm.unregisterDisplayListener(it) }
+        displayListener = null
+    }
+
     private fun startForegroundWithType(hasProjection: Boolean) {
         val notification = buildNotification(
-            if (uiState.connected) "Connected to ${uiState.pcName}" else "Phone2PC background service active"
+            if (uiState.connected) "Connected to ${uiState.pcName} (TLS)" else "Phone2PC background service active"
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val fgsType = if (hasProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -164,11 +208,18 @@ class Phone2PcService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val disconnectIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, Phone2PcService::class.java).apply { action = ACTION_DISCONNECT },
+            PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Phone2PC")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(openIntent)
+            .addAction(0, "Disconnect", disconnectIntent)
             .setOngoing(true)
             .build()
     }
@@ -184,29 +235,90 @@ class Phone2PcService : Service() {
         mainHandler.post { onStateChanged?.invoke(next) }
     }
 
-    fun connect(ip: String, port: Int, pin: String) {
+    private fun buildPinnedTlsClients(expectedSha: String): Pair<OkHttpClient, OkHttpClient> {
+        val trustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull() ?: throw CertificateException("Empty server certificate")
+                val digest = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+                val actualSha = digest.joinToString("") { "%02x".format(it) }
+                val targetSha = expectedSha.ifEmpty { pinnedSessionSha256 }
+                if (targetSha.isNotEmpty() && !actualSha.equals(targetSha, ignoreCase = true)) {
+                    throw CertificateException("TLS certificate fingerprint mismatch")
+                }
+                if (pinnedSessionSha256.isEmpty()) {
+                    pinnedSessionSha256 = actualSha
+                }
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+
+        val wsClient = OkHttpClient.Builder()
+            .sslSocketFactory(sslContext.socketFactory, trustManager)
+            .hostnameVerifier { _, _ -> true }
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .build()
+
+        val httpFileClient = wsClient.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+
+        return wsClient to httpFileClient
+    }
+
+    fun connect(ips: List<String>, port: Int, pin: String, certSha256: String = "") {
+        val cleanIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIps.isEmpty()) return
+
         disconnect(keepServiceAlive = true)
-        activeIp = ip.trim()
+        candidateIps = cleanIps
+        candidateIpIndex = 0
         activePort = port
         activePin = pin.trim()
+        expectedCertSha256 = certSha256.trim().lowercase()
+        pinnedSessionSha256 = expectedCertSha256
+
+        val (wsClient, fileClient) = buildPinnedTlsClients(expectedCertSha256)
+        activeHttpClient = wsClient
+        fileTransferClient = fileClient
 
         startForegroundWithType(hasProjection = mediaProjection != null)
+        attemptConnectNextIp()
+    }
+
+    private fun attemptConnectNextIp() {
+        val client = activeHttpClient ?: return
+        if (candidateIpIndex >= candidateIps.size) {
+            handleDisconnected("Could not reach PC on any LAN IP")
+            return
+        }
+
+        activeIp = candidateIps[candidateIpIndex]
         updateState {
             copy(
                 connected = false,
                 connecting = true,
                 accessibilityEnabled = RemoteControlAccessibilityService.isEnabled(),
-                lastLog = "Connecting to $activeIp:$activePort..."
+                lastLog = "Connecting securely to $activeIp:$activePort..."
             )
         }
 
         val request = Request.Builder()
-            .url("ws://$activeIp:$activePort/ws")
+            .url("wss://$activeIp:$activePort/ws")
             .build()
 
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val (w, h, _) = getScreenMetrics()
+                lastKnownWidth = w
+                lastKnownHeight = h
                 val (bat, charging) = getBatteryStats()
                 val hello = JSONObject().apply {
                     put("type", "hello")
@@ -237,7 +349,12 @@ class Phone2PcService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                handleDisconnected("Connection failed: ${t.message}")
+                if (!uiState.connected && uiState.connecting && candidateIpIndex + 1 < candidateIps.size) {
+                    candidateIpIndex += 1
+                    mainHandler.post { attemptConnectNextIp() }
+                } else {
+                    handleDisconnected("Connection failed: ${t.message}")
+                }
             }
         })
     }
@@ -261,6 +378,7 @@ class Phone2PcService : Service() {
 
     fun disconnect(keepServiceAlive: Boolean = false) {
         mainHandler.removeCallbacks(statusRunnable)
+        candidateIps = emptyList()
         stopScreenCapture()
         try {
             webSocket?.close(1000, "Client disconnected")
@@ -268,6 +386,7 @@ class Phone2PcService : Service() {
         }
         webSocket = null
         sessionToken = ""
+        pinnedSessionSha256 = ""
         updateState {
             copy(
                 connected = false,
@@ -301,10 +420,10 @@ class Phone2PcService : Service() {
                             connecting = false,
                             pcName = pcName,
                             accessibilityEnabled = RemoteControlAccessibilityService.isEnabled(),
-                            lastLog = "Paired with $pcName"
+                            lastLog = "Paired securely with $pcName"
                         )
                     }
-                    updateNotification("Connected to $pcName")
+                    updateNotification("Connected to $pcName (TLS)")
                     mainHandler.post(statusRunnable)
                 } else {
                     val reason = msg.optString("reason", "Authentication rejected")
@@ -312,17 +431,9 @@ class Phone2PcService : Service() {
                     updateState { copy(connected = false, connecting = false, lastLog = "Auth failed: $reason") }
                 }
             }
-            "touch" -> {
-                RemoteControlAccessibilityService.instance?.handleTouch(msg)
-            }
-            "nav" -> {
-                RemoteControlAccessibilityService.instance?.handleNav(msg.optString("action"))
-            }
-            "text_input" -> {
-                mainHandler.post {
-                    RemoteControlAccessibilityService.instance?.handleTextInput(msg)
-                }
-            }
+            "touch" -> RemoteControlAccessibilityService.instance?.handleTouch(msg)
+            "nav" -> RemoteControlAccessibilityService.instance?.handleNav(msg.optString("action"))
+            "text_input" -> RemoteControlAccessibilityService.instance?.handleTextInput(msg)
             "clipboard_set" -> {
                 val txt = msg.optString("text", "")
                 mainHandler.post {
@@ -375,6 +486,8 @@ class Phone2PcService : Service() {
 
         mediaProjection = projection
         val (w, h, dpi) = getScreenMetrics()
+        lastKnownWidth = w
+        lastKnownHeight = h
 
         val capturer = ScreenCapturer(
             projection = projection,
@@ -442,7 +555,8 @@ class Phone2PcService : Service() {
     }
 
     fun sendFileUri(uri: Uri) {
-        if (!uiState.connected || sessionToken.isEmpty()) {
+        val client = fileTransferClient
+        if (!uiState.connected || sessionToken.isEmpty() || client == null) {
             updateState { copy(lastLog = "Connect to PC before sending files") }
             return
         }
@@ -453,7 +567,7 @@ class Phone2PcService : Service() {
 
             try {
                 val encodedName = URLEncoder.encode(fileName, "UTF-8")
-                val url = "http://$activeIp:$activePort/api/files/upload?token=$sessionToken&name=$encodedName&size=$fileSize&transferId=$transferId"
+                val url = "https://$activeIp:$activePort/api/files/upload?token=$sessionToken&name=$encodedName&size=$fileSize&transferId=$transferId"
 
                 val body = object : RequestBody() {
                     override fun contentType() = "application/octet-stream".toMediaType()
@@ -470,7 +584,8 @@ class Phone2PcService : Service() {
                                 totalSent += read
                                 if (totalSent - lastReport >= 262_144) {
                                     lastReport = totalSent
-                                    sendTransferProgress(transferId, "phone_to_pc", fileName, totalSent, fileSize, "in_progress")
+                                    val reportedTotal = if (fileSize > 0) fileSize else totalSent
+                                    sendTransferProgress(transferId, "phone_to_pc", fileName, totalSent, reportedTotal, "in_progress")
                                 }
                             }
                         } ?: throw IllegalStateException("Cannot open file")
@@ -478,7 +593,7 @@ class Phone2PcService : Service() {
                 }
 
                 val req = Request.Builder().url(url).post(body).build()
-                httpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("HTTP ${resp.code}")
                     }
@@ -492,24 +607,28 @@ class Phone2PcService : Service() {
     }
 
     private fun downloadIncomingFile(transferId: String, fileName: String, fileSize: Long, downloadPath: String) {
+        val client = fileTransferClient ?: return
         ioExecutor.execute {
-            updateState { copy(lastLog = "Receiving $fileName...") }
+            val safeName = File(fileName).name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), "_").ifBlank {
+                "file_${System.currentTimeMillis()}"
+            }
+            updateState { copy(lastLog = "Receiving $safeName...") }
             try {
-                val url = "http://$activeIp:$activePort$downloadPath"
+                val url = "https://$activeIp:$activePort$downloadPath"
                 val req = Request.Builder().url(url).get().build()
-                httpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                     val bodyStream = resp.body?.byteStream() ?: throw IllegalStateException("Empty body")
 
-                    saveStreamToDownloads(fileName, bodyStream) { received ->
-                        sendTransferProgress(transferId, "pc_to_phone", fileName, received, fileSize, "in_progress")
+                    saveStreamToDownloads(safeName, bodyStream) { received ->
+                        sendTransferProgress(transferId, "pc_to_phone", safeName, received, fileSize, "in_progress")
                     }
                 }
-                sendTransferProgress(transferId, "pc_to_phone", fileName, fileSize, fileSize, "completed")
-                updateState { copy(lastLog = "Saved $fileName to Downloads/Phone2PC") }
+                sendTransferProgress(transferId, "pc_to_phone", safeName, fileSize, fileSize, "completed")
+                updateState { copy(lastLog = "Saved $safeName to Downloads/Phone2PC") }
             } catch (e: Exception) {
-                sendTransferProgress(transferId, "pc_to_phone", fileName, 0, fileSize, "failed", e.message)
-                updateState { copy(lastLog = "Receive failed ($fileName): ${e.message}") }
+                sendTransferProgress(transferId, "pc_to_phone", safeName, 0, fileSize, "failed", e.message)
+                updateState { copy(lastLog = "Receive failed ($safeName): ${e.message}") }
             }
         }
     }
@@ -550,7 +669,7 @@ class Phone2PcService : Service() {
             @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Phone2PC")
             if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
+            val outFile = resolveUniqueFile(dir, fileName)
             FileOutputStream(outFile).use { out ->
                 while (true) {
                     val read = input.read(buf)
@@ -564,6 +683,20 @@ class Phone2PcService : Service() {
                 }
             }
         }
+    }
+
+    private fun resolveUniqueFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$stem ($counter)$ext")
+            counter++
+        }
+        return candidate
     }
 
     private fun sendTransferProgress(
@@ -597,7 +730,7 @@ class Phone2PcService : Service() {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                     if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-                    if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
         return name to size
