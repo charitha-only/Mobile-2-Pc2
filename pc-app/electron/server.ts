@@ -139,6 +139,9 @@ export class Phone2PcServer extends EventEmitter {
   // PIN brute-force protection
   private failedPinAttempts = 0;
   private pinLockedUntil = 0;
+  private wsHeartbeatTimer: NodeJS.Timeout | null = null;
+  private outgoingCleanupTimer: NodeJS.Timeout | null = null;
+  private socketAlive = false;
 
   constructor(config: ServerConfig) {
     super();
@@ -286,6 +289,25 @@ export class Phone2PcServer extends EventEmitter {
     this.wss = new WebSocketServer({ server: this.httpsServer, path: '/ws', maxPayload: 32 * 1024 * 1024 });
     this.wss.on('connection', (ws, req) => this.handleWsConnection(ws, req));
 
+    this.wsHeartbeatTimer = setInterval(() => {
+      if (!this.activeSocket || this.activeSocket.readyState !== WebSocket.OPEN) return;
+      if (!this.socketAlive) {
+        this.activeSocket.terminate();
+        return;
+      }
+      this.socketAlive = false;
+      this.activeSocket.ping();
+    }, 10_000);
+
+    this.outgoingCleanupTimer = setInterval(() => {
+      const cutoff = Date.now() - 15 * 60 * 1000;
+      for (const [id, item] of this.outgoingFiles.entries()) {
+        if ((item as OutgoingFile & { createdAt?: number }).createdAt && (item as OutgoingFile & { createdAt: number }).createdAt < cutoff) {
+          this.outgoingFiles.delete(id);
+        }
+      }
+    }, 60_000);
+
     await new Promise<void>((resolve, reject) => {
       const server = this.httpsServer!;
       server.once('error', reject);
@@ -347,6 +369,15 @@ export class Phone2PcServer extends EventEmitter {
   }
 
   public async stop(): Promise<void> {
+    if (this.wsHeartbeatTimer) {
+      clearInterval(this.wsHeartbeatTimer);
+      this.wsHeartbeatTimer = null;
+    }
+    if (this.outgoingCleanupTimer) {
+      clearInterval(this.outgoingCleanupTimer);
+      this.outgoingCleanupTimer = null;
+    }
+
     if (this.activeSocket) {
       try {
         this.activeSocket.close(1000, 'Server stopping');
@@ -379,7 +410,8 @@ export class Phone2PcServer extends EventEmitter {
   }
 
   private verifyPinConstantTime(supplied: string): boolean {
-    const a = Buffer.from(supplied.padEnd(6, '\0'), 'utf8');
+    if (!/^\d{6}$/.test(supplied)) return false;
+    const a = Buffer.from(supplied, 'utf8');
     const b = Buffer.from(this.pin, 'utf8');
     if (a.length !== b.length) return false;
     return crypto.timingSafeEqual(a, b);
@@ -439,11 +471,15 @@ export class Phone2PcServer extends EventEmitter {
           }
 
           this.activeSocket = ws;
+          this.socketAlive = true;
+          ws.on('pong', () => {
+            if (this.activeSocket === ws) this.socketAlive = true;
+          });
           this.sessionToken = crypto.randomBytes(24).toString('hex');
           this.connectedDevice = {
-            deviceName: String(msg.deviceName || 'Android Phone'),
-            model: String(msg.model || 'Unknown'),
-            androidVersion: String(msg.androidVersion || ''),
+            deviceName: String(msg.deviceName || 'Android Phone').slice(0, 64),
+            model: String(msg.model || 'Unknown').slice(0, 64),
+            androidVersion: String(msg.androidVersion || '').slice(0, 16),
             screenWidth: Number(msg.screenWidth || 1080),
             screenHeight: Number(msg.screenHeight || 2400),
             batteryLevel: Number(msg.batteryLevel ?? -1),
@@ -491,7 +527,7 @@ export class Phone2PcServer extends EventEmitter {
           break;
         }
         case 'clipboard_update': {
-          if (typeof msg.text === 'string') {
+          if (typeof msg.text === 'string' && msg.text.length <= 256_000) {
             this.emit('phone_clipboard', msg.text);
           }
           break;
@@ -558,9 +594,10 @@ export class Phone2PcServer extends EventEmitter {
       filePath,
       fileName,
       fileSize: stat.size,
-    });
+      createdAt: Date.now(),
+    } as OutgoingFile & { createdAt: number });
 
-    const downloadPath = `/api/files/download/${transferId}?token=${this.sessionToken}`;
+    const downloadPath = `/api/files/download/${transferId}`;
     this.sendControl({
       type: 'file_incoming',
       transferId,
@@ -598,7 +635,13 @@ export class Phone2PcServer extends EventEmitter {
       return;
     }
 
-    const token = parsed.searchParams.get('token');
+    const authHeader = req.headers.authorization;
+    const bearerToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : null;
+    const headerToken = typeof req.headers['x-phone2pc-token'] === 'string' ? req.headers['x-phone2pc-token'] : null;
+    const token = bearerToken || headerToken;
     if (!this.verifyToken(token)) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
@@ -628,6 +671,7 @@ export class Phone2PcServer extends EventEmitter {
     fs.mkdirSync(this.downloadDir, { recursive: true });
     const destPath = resolveUniqueFilePath(this.downloadDir, safeName);
 
+    const MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB cap
     let bytesTransferred = 0;
     let lastEmitBytes = 0;
 
@@ -645,6 +689,12 @@ export class Phone2PcServer extends EventEmitter {
     await new Promise<void>((resolve, reject) => {
       req.on('data', (chunk: Buffer) => {
         bytesTransferred += chunk.length;
+        if (bytesTransferred > MAX_UPLOAD_BYTES) {
+          req.destroy();
+          writeStream.destroy();
+          reject(new Error('Upload exceeded 4 GB size limit'));
+          return;
+        }
         if (bytesTransferred - lastEmitBytes >= 262144) {
           lastEmitBytes = bytesTransferred;
           this.emit('transfer_progress', {

@@ -114,12 +114,19 @@ test('Phone2PcServer enforces TLS + PIN auth, rejects invalid PIN, forwards vide
   assert.equal(receivedFrames.length, 1);
   assert.deepEqual(receivedFrames[0], mockFrame);
 
-  // 4. Phone -> PC upload over HTTPS
+  // 4. Phone -> PC upload over HTTPS (Authorization header; query-param token rejected)
   const uploadPayload = Buffer.from('Hello from TLS Phone2PC!');
+  const unauthRes = await httpsRequest(
+    `https://127.0.0.1:${port}/api/files/upload?token=${ack.sessionToken}&name=bad.txt&size=${uploadPayload.length}`,
+    { method: 'POST', body: uploadPayload }
+  );
+  assert.equal(unauthRes.status, 401);
+
   const uploadRes = await httpsRequest(
-    `https://127.0.0.1:${port}/api/files/upload?token=${ack.sessionToken}&name=hello.txt&size=${uploadPayload.length}`,
+    `https://127.0.0.1:${port}/api/files/upload?name=hello.txt&size=${uploadPayload.length}`,
     {
       method: 'POST',
+      headers: { Authorization: `Bearer ${ack.sessionToken}` },
       body: uploadPayload,
     }
   );
@@ -128,7 +135,7 @@ test('Phone2PcServer enforces TLS + PIN auth, rejects invalid PIN, forwards vide
   assert.equal(uploadJson.ok, true);
   assert.equal(fs.readFileSync(uploadJson.savedPath, 'utf8'), 'Hello from TLS Phone2PC!');
 
-  // 5. PC -> Phone download over HTTPS
+  // 5. PC -> Phone download over HTTPS with Bearer token
   const srcFile = path.join(downloadDir, 'sample-from-pc.bin');
   fs.writeFileSync(srcFile, 'PC-TO-PHONE-TLS-CONTENT');
 
@@ -141,8 +148,11 @@ test('Phone2PcServer enforces TLS + PIN auth, rejects invalid PIN, forwards vide
   const incomingMsg = await incomingPromise;
   assert.equal(incomingMsg.type, 'file_incoming');
   assert.equal(incomingMsg.fileName, 'sample-from-pc.bin');
+  assert.ok(!incomingMsg.downloadPath.includes('token='));
 
-  const dlRes = await httpsRequest(`https://127.0.0.1:${port}${incomingMsg.downloadPath}`);
+  const dlRes = await httpsRequest(`https://127.0.0.1:${port}${incomingMsg.downloadPath}`, {
+    headers: { Authorization: `Bearer ${ack.sessionToken}` },
+  });
   assert.equal(dlRes.status, 200);
   assert.equal(dlRes.body.toString('utf8'), 'PC-TO-PHONE-TLS-CONTENT');
 

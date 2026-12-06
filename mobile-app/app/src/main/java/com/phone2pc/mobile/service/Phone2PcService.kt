@@ -139,6 +139,8 @@ class Phone2PcService : Service() {
     override fun onDestroy() {
         unregisterDisplayRotationListener()
         disconnect(keepServiceAlive = true)
+        activeHttpClient?.connectionPool?.evictAll()
+        activeHttpClient?.dispatcher?.executorService?.shutdown()
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -414,13 +416,18 @@ class Phone2PcService : Service() {
                 if (msg.optBoolean("ok", false)) {
                     sessionToken = msg.optString("sessionToken", "")
                     val pcName = msg.optString("pcName", activeIp)
+                    val shortFp = pinnedSessionSha256.take(12).uppercase()
                     updateState {
                         copy(
                             connected = true,
                             connecting = false,
                             pcName = pcName,
                             accessibilityEnabled = RemoteControlAccessibilityService.isEnabled(),
-                            lastLog = "Paired securely with $pcName"
+                            lastLog = if (shortFp.isNotEmpty()) {
+                                "Paired with $pcName (TLS: $shortFp)"
+                            } else {
+                                "Paired securely with $pcName"
+                            }
                         )
                     }
                     updateNotification("Connected to $pcName (TLS)")
@@ -514,11 +521,12 @@ class Phone2PcService : Service() {
     fun stopScreenCapture() {
         screenCapturer?.stop()
         screenCapturer = null
+        val proj = mediaProjection
+        mediaProjection = null
         try {
-            mediaProjection?.stop()
+            proj?.stop()
         } catch (_: Exception) {
         }
-        mediaProjection = null
         updateState { copy(projectionActive = false) }
         if (uiState.connected) {
             sendStatusUpdate()
@@ -567,7 +575,7 @@ class Phone2PcService : Service() {
 
             try {
                 val encodedName = URLEncoder.encode(fileName, "UTF-8")
-                val url = "https://$activeIp:$activePort/api/files/upload?token=$sessionToken&name=$encodedName&size=$fileSize&transferId=$transferId"
+                val url = "https://$activeIp:$activePort/api/files/upload?name=$encodedName&size=$fileSize&transferId=$transferId"
 
                 val body = object : RequestBody() {
                     override fun contentType() = "application/octet-stream".toMediaType()
@@ -592,7 +600,11 @@ class Phone2PcService : Service() {
                     }
                 }
 
-                val req = Request.Builder().url(url).post(body).build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $sessionToken")
+                    .post(body)
+                    .build()
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("HTTP ${resp.code}")
@@ -615,7 +627,11 @@ class Phone2PcService : Service() {
             updateState { copy(lastLog = "Receiving $safeName...") }
             try {
                 val url = "https://$activeIp:$activePort$downloadPath"
-                val req = Request.Builder().url(url).get().build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $sessionToken")
+                    .get()
+                    .build()
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                     val bodyStream = resp.body?.byteStream() ?: throw IllegalStateException("Empty body")

@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
@@ -46,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingPin: String = ""
     private var pendingCertSha256: String = ""
     private var selectedCertSha256: String = ""
+    private var updatingInputsProgrammatically = false
 
     private val prefs by lazy { getSharedPreferences("phone2pc_prefs", Context.MODE_PRIVATE) }
 
@@ -86,9 +88,11 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Invalid Phone2PC QR code", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
+            updatingInputsProgrammatically = true
             binding.etIp.setText(target.ips.first())
             binding.etPort.setText(target.port.toString())
             binding.etPin.setText(target.pin)
+            updatingInputsProgrammatically = false
             selectedCertSha256 = target.certSha256
             connectWithTargets(target.ips, target.port, target.pin, target.certSha256)
         }
@@ -153,6 +157,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupClicks() {
+        binding.etIp.doAfterTextChanged {
+            if (!updatingInputsProgrammatically) selectedCertSha256 = ""
+        }
+        binding.etPort.doAfterTextChanged {
+            if (!updatingInputsProgrammatically) selectedCertSha256 = ""
+        }
+
         binding.btnScanQr.setOnClickListener {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED
@@ -177,8 +188,10 @@ class MainActivity : AppCompatActivity() {
                             val btn = MaterialButton(this).apply {
                                 text = "${pc.name} (${pc.ips.first()}:${pc.port})"
                                 setOnClickListener {
+                                    updatingInputsProgrammatically = true
                                     binding.etIp.setText(pc.ips.first())
                                     binding.etPort.setText(pc.port.toString())
+                                    updatingInputsProgrammatically = false
                                     selectedCertSha256 = pc.certSha256
                                     binding.etPin.requestFocus()
                                 }

@@ -43,6 +43,13 @@ function createWindow() {
     mainWindow?.focus();
   });
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!targetUrl.startsWith('file://') && !targetUrl.startsWith('http://localhost:5173')) {
+      event.preventDefault();
+    }
+  });
+
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else if (isDev && fs.existsSync(path.join(__dirname, '../dist/index.html'))) {
@@ -167,8 +174,11 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('open-path', async (_event, targetPath: string) => {
-    if (targetPath && fs.existsSync(targetPath)) {
-      shell.showItemInFolder(targetPath);
+    if (!server || !targetPath) return;
+    const baseDir = path.resolve(server.getDownloadDir());
+    const resolved = path.resolve(targetPath);
+    if ((resolved === baseDir || resolved.startsWith(baseDir + path.sep)) && fs.existsSync(resolved)) {
+      shell.showItemInFolder(resolved);
     }
   });
 

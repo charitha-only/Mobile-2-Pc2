@@ -31,7 +31,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
-  const decoderConfiguringRef = useRef(false);
+  const selectedCodecRef = useRef('avc1.42E01F');
   const waitingForKeyframeRef = useRef(true);
   const lastStreamDimRef = useRef('');
   const frameCountRef = useRef(0);
@@ -62,6 +62,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
     if (!ctx) return;
 
     const pickBestCodec = async () => {
+      if (typeof VideoDecoder === 'undefined') return 'avc1.42E01F';
       const candidates = ['avc1.42E028', 'avc1.420028', 'avc1.4D4028', 'avc1.42E01F'];
       for (const codec of candidates) {
         try {
@@ -78,14 +79,17 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
       return 'avc1.42E01F';
     };
 
+    pickBestCodec().then((codec) => {
+      selectedCodecRef.current = codec;
+    });
+
     const ensureH264Decoder = () => {
       if (decoderRef.current && decoderRef.current.state === 'configured') {
         return decoderRef.current;
       }
-      if (typeof VideoDecoder === 'undefined' || decoderConfiguringRef.current) {
+      if (typeof VideoDecoder === 'undefined') {
         return null;
       }
-      decoderConfiguringRef.current = true;
       if (decoderRef.current && decoderRef.current.state !== 'closed') {
         try {
           decoderRef.current.close();
@@ -111,23 +115,14 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
           onRequestKeyframe();
         },
       });
+      decoder.configure({
+        codec: selectedCodecRef.current,
+        optimizeForLatency: true,
+        hardwareAcceleration: 'prefer-hardware',
+      });
       decoderRef.current = decoder;
       waitingForKeyframeRef.current = true;
-
-      pickBestCodec()
-        .then((codec) => {
-          if (decoder.state === 'closed') return;
-          decoder.configure({
-            codec,
-            optimizeForLatency: true,
-            hardwareAcceleration: 'prefer-hardware',
-          });
-        })
-        .finally(() => {
-          decoderConfiguringRef.current = false;
-        });
-
-      return decoder.state === 'configured' ? decoder : null;
+      return decoder;
     };
 
     const unsubscribe = window.phone2pc.onVideoFrame((rawFrame) => {
@@ -340,6 +335,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
           }}
           onWheel={handleWheel}
           onKeyDown={handleKeyDown}
+          onContextMenu={(e) => e.preventDefault()}
         />
         {ripples.map((r) => (
           <span
