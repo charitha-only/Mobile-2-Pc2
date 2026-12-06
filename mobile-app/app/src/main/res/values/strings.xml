@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Phone2PC</string>
+    <string name="accessibility_service_label">Phone2PC Remote Control</string>
+    <string name="accessibility_service_description">Allows your paired PC over Wi-Fi to perform touch gestures, navigation actions, and text input on your phone screen.</string>
+</resources>

@@ -1,0 +1,15 @@
+# PC App
+pc-app/node_modules/
+pc-app/dist/
+pc-app/dist-electron/
+pc-app/release/
+
+# Android App
+mobile-app/.gradle/
+mobile-app/.idea/
+mobile-app/local.properties
+mobile-app/app/build/
+mobile-app/build/
+*.iml
+.DS_Store
+Thumbs.db
