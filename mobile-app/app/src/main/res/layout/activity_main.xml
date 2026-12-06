@@ -17,7 +17,7 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingBottom="14dp">
+            android:paddingBottom="8dp">
 
             <TextView
                 android:layout_width="0dp"
@@ -27,6 +27,18 @@
                 android:textColor="#F8FAFC"
                 android:textSize="24sp"
                 android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnPrivacyInfo"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:minHeight="36dp"
+                android:paddingHorizontal="10dp"
+                android:text="Privacy"
+                android:textSize="12sp"
+                app:cornerRadius="10dp" />
 
             <TextView
                 android:id="@+id/tvConnectionBadge"
@@ -40,6 +52,18 @@
                 android:textSize="12sp"
                 android:textStyle="bold" />
         </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="#0D2818"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="8dp"
+            android:text="100% Local Wi-Fi TLS · Zero Data Collected · No Cloud or Tracking"
+            android:textColor="#86EFAC"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <!-- Pairing Card -->
         <com.google.android.material.card.MaterialCardView
@@ -190,7 +214,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="10dp"
-                    android:text="2. Screen Share &amp; Remote Control"
+                    android:text="2. Screen Share &amp; Security Controls"
                     android:textColor="#F8FAFC"
                     android:textSize="16sp"
                     android:textStyle="bold" />
@@ -227,6 +251,26 @@
                         android:text="Enable"
                         app:cornerRadius="10dp" />
                 </LinearLayout>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchAllowRemoteControl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:checked="true"
+                    android:text="Allow PC Touch &amp; Keyboard Control"
+                    android:textColor="#E2E8F0"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchAutoStopOnLock"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:checked="true"
+                    android:text="Auto-Stop Screen Share When Phone Locks"
+                    android:textColor="#E2E8F0"
+                    android:textSize="13sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

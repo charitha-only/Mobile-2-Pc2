@@ -5,9 +5,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
@@ -25,6 +27,7 @@ import android.provider.OpenableColumns
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.phone2pc.mobile.MainActivity
 import com.phone2pc.mobile.R
 import com.phone2pc.mobile.accessibility.RemoteControlAccessibilityService
@@ -103,6 +106,16 @@ class Phone2PcService : Service() {
     private var lastKnownHeight = 0
 
     @Volatile
+    var remoteControlAllowed: Boolean = true
+        private set
+
+    @Volatile
+    var autoStopOnScreenOff: Boolean = true
+        private set
+
+    private var screenOffReceiver: BroadcastReceiver? = null
+
+    @Volatile
     var uiState = ServiceUiState()
         private set
 
@@ -123,6 +136,7 @@ class Phone2PcService : Service() {
         super.onCreate()
         createNotificationChannel()
         registerDisplayRotationListener()
+        registerScreenOffReceiver()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -137,12 +151,49 @@ class Phone2PcService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterScreenOffReceiver()
         unregisterDisplayRotationListener()
         disconnect(keepServiceAlive = true)
         activeHttpClient?.connectionPool?.evictAll()
         activeHttpClient?.dispatcher?.executorService?.shutdown()
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    fun setSecurityOptions(allowRemoteControl: Boolean, autoStopOnLock: Boolean) {
+        remoteControlAllowed = allowRemoteControl
+        autoStopOnScreenOff = autoStopOnLock
+        if (uiState.connected) {
+            sendStatusUpdate()
+        }
+    }
+
+    private fun registerScreenOffReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF && autoStopOnScreenOff && mediaProjection != null) {
+                    stopScreenCapture()
+                    updateState { copy(lastLog = "Screen share auto-stopped for privacy on lock") }
+                }
+            }
+        }
+        screenOffReceiver = receiver
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        screenOffReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+        }
+        screenOffReceiver = null
     }
 
     private fun registerDisplayRotationListener() {
@@ -333,6 +384,7 @@ class Phone2PcService : Service() {
                     put("batteryLevel", bat)
                     put("isCharging", charging)
                     put("accessibilityEnabled", RemoteControlAccessibilityService.isEnabled())
+                    put("remoteControlAllowed", remoteControlAllowed)
                     put("projectionActive", mediaProjection != null)
                 }
                 webSocket.send(hello.toString())
@@ -438,10 +490,16 @@ class Phone2PcService : Service() {
                     updateState { copy(connected = false, connecting = false, lastLog = "Auth failed: $reason") }
                 }
             }
-            "touch" -> RemoteControlAccessibilityService.instance?.handleTouch(msg)
-            "nav" -> RemoteControlAccessibilityService.instance?.handleNav(msg.optString("action"))
-            "text_input" -> RemoteControlAccessibilityService.instance?.handleTextInput(msg)
-            "clipboard_set" -> {
+            "touch" -> if (remoteControlAllowed) {
+                RemoteControlAccessibilityService.instance?.handleTouch(msg)
+            }
+            "nav" -> if (remoteControlAllowed) {
+                RemoteControlAccessibilityService.instance?.handleNav(msg.optString("action"))
+            }
+            "text_input" -> if (remoteControlAllowed) {
+                RemoteControlAccessibilityService.instance?.handleTextInput(msg)
+            }
+            "clipboard_set" -> if (remoteControlAllowed) {
                 val txt = msg.optString("text", "")
                 mainHandler.post {
                     RemoteControlAccessibilityService.instance?.setClipboard(txt)
@@ -544,6 +602,7 @@ class Phone2PcService : Service() {
             put("screenWidth", w)
             put("screenHeight", h)
             put("accessibilityEnabled", RemoteControlAccessibilityService.isEnabled())
+            put("remoteControlAllowed", remoteControlAllowed)
             put("projectionActive", mediaProjection != null)
             put("streamMode", screenCapturer?.currentMode ?: preferredMode)
         }

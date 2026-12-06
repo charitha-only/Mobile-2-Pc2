@@ -2,6 +2,8 @@
 
 Phone2PC connects your **Android phone** and **Windows PC** securely over **Wi-Fi (LAN)** using **TLS-encrypted WebSockets (`wss://`) and HTTPS (`https://`)** with SHA-256 certificate pinning and 6-digit PIN pairing — no USB cable or ADB required.
 
+> **Privacy Guarantee:** 100% local Wi-Fi only · Zero data collection · Zero cloud servers or tracking. See [PRIVACY_POLICY.md](PRIVACY_POLICY.md).
+
 ## Direct Downloads (GitHub Releases)
 
 Download the pre-built installers separately from the **[Latest Release (v1.0.0)](https://github.com/charitha-only/Mobile-2-Pc2/releases/tag/v1.0.0)**:

@@ -7,15 +7,18 @@ import {
   Bell,
   Camera,
   Clipboard,
+  Eye,
   FolderOpen,
   Home,
   Layers,
   Lock,
   MonitorSmartphone,
+  MousePointerClick,
   Play,
   RefreshCw,
   Send,
   Settings2,
+  ShieldCheck,
   Smartphone,
   Square,
   UploadCloud,
@@ -46,6 +49,8 @@ export function App() {
   const [textDraft, setTextDraft] = useState('');
   const [phoneClipboard, setPhoneClipboard] = useState('');
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [viewOnly, setViewOnly] = useState(false);
+  const [showSecurityModal, setShowSecurityModal] = useState(false);
 
   useEffect(() => {
     window.phone2pc.getInitialState().then((state) => {
@@ -156,6 +161,31 @@ export function App() {
         </div>
       )}
 
+      {showSecurityModal && (
+        <div className="modal-backdrop" onClick={() => setShowSecurityModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>
+              <ShieldCheck size={20} color="#22c55e" />
+              Privacy &amp; Local Security Guarantee
+            </h3>
+            <p className="muted-note" style={{ fontSize: 13 }}>
+              Phone2PC operates <strong>100% on your local Wi-Fi network</strong>. Zero data, files, screen frames, or keystrokes are ever collected or sent to external servers.
+            </p>
+            <ul>
+              <li><strong>End-to-End LAN TLS (`wss://` &amp; `https://`):</strong> Encrypted with a 2048-bit RSA certificate and SHA-256 fingerprint pinning.</li>
+              <li><strong>Pairing PIN &amp; Brute-Force Lockout:</strong> PIN auto-rotates every 5 minutes while unpaired and locks out after 5 wrong attempts.</li>
+              <li><strong>Header-Only Session Tokens:</strong> File transfers authenticate using Bearer tokens and enforce strict download path isolation.</li>
+              <li><strong>User-Controlled Permissions:</strong> Screen share and remote touch/keyboard can be paused instantly from either your phone or PC.</li>
+            </ul>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button className="btn primary" onClick={() => setShowSecurityModal(false)}>
+                Got it
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <header className="topbar">
         <div className="brand">
           <div className="brand-icon">
@@ -165,6 +195,10 @@ export function App() {
         </div>
 
         <div className="status-pills">
+          <button className="pill ok" style={{ cursor: 'pointer' }} onClick={() => setShowSecurityModal(true)}>
+            <ShieldCheck size={14} />
+            Local TLS · Zero Data Collected
+          </button>
           {device ? (
             <>
               <span className="pill ok">
@@ -183,6 +217,11 @@ export function App() {
               {!device.accessibilityEnabled && (
                 <span className="pill warn">
                   Touch Control Off — Enable Accessibility on Phone
+                </span>
+              )}
+              {device.accessibilityEnabled && device.remoteControlAllowed === false && (
+                <span className="pill warn">
+                  Remote Control Paused on Phone
                 </span>
               )}
               <button className="btn danger" onClick={() => window.phone2pc.disconnectDevice()}>
@@ -250,6 +289,7 @@ export function App() {
                 deviceWidth={device.screenWidth}
                 deviceHeight={device.screenHeight}
                 projectionActive={device.projectionActive}
+                viewOnly={viewOnly || device.remoteControlAllowed === false}
                 onTouch={sendControl}
                 onTextInput={sendControl}
                 onRequestKeyframe={handleRequestKeyframe}
@@ -257,6 +297,15 @@ export function App() {
               />
 
               <aside className="control-dock" title="Remote Navigation & Device Controls">
+                <button
+                  className={`btn icon-only ${viewOnly ? 'primary' : ''}`}
+                  title={viewOnly ? 'View-Only Mode Active (Click to allow PC touch)' : 'Toggle View-Only Lock'}
+                  onClick={() => setViewOnly((v) => !v)}
+                >
+                  {viewOnly ? <Eye size={16} /> : <MousePointerClick size={16} />}
+                </button>
+
+                <div className="dock-divider" />
                 <button
                   className="btn icon-only"
                   title="Back"

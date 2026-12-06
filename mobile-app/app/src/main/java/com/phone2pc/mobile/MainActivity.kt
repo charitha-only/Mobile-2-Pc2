@@ -57,6 +57,10 @@ class MainActivity : AppCompatActivity() {
             service = svc
             isBound = true
             svc.onStateChanged = { state -> renderState(state) }
+            svc.setSecurityOptions(
+                binding.switchAllowRemoteControl.isChecked,
+                binding.switchAutoStopOnLock.isChecked
+            )
             renderState(svc.uiState)
             flushPendingConnect()
             flushPendingSharedUris()
@@ -120,17 +124,17 @@ class MainActivity : AppCompatActivity() {
 
         binding.etIp.setText(prefs.getString("last_ip", ""))
         binding.etPort.setText(prefs.getInt("last_port", ProtocolConstants.DEFAULT_PORT).toString())
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+        binding.switchAllowRemoteControl.isChecked = prefs.getBoolean("allow_remote_control", true)
+        binding.switchAutoStopOnLock.isChecked = prefs.getBoolean("auto_stop_on_lock", true)
 
         setupClicks()
         handleIncomingShareIntent(intent)
+
+        if (!prefs.getBoolean("seen_privacy_pledge_v1", false)) {
+            showPrivacyAndPermissionsDialog(firstLaunch = true)
+        } else {
+            maybePromptNotificationPermission()
+        }
 
         val svcIntent = Intent(this, Phone2PcService::class.java)
         bindService(svcIntent, serviceConnection, Context.BIND_AUTO_CREATE)
@@ -164,13 +168,27 @@ class MainActivity : AppCompatActivity() {
             if (!updatingInputsProgrammatically) selectedCertSha256 = ""
         }
 
+        binding.btnPrivacyInfo.setOnClickListener {
+            showPrivacyAndPermissionsDialog(firstLaunch = false)
+        }
+
+        binding.switchAllowRemoteControl.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("allow_remote_control", isChecked).apply()
+            service?.setSecurityOptions(isChecked, binding.switchAutoStopOnLock.isChecked)
+        }
+
+        binding.switchAutoStopOnLock.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("auto_stop_on_lock", isChecked).apply()
+            service?.setSecurityOptions(binding.switchAllowRemoteControl.isChecked, isChecked)
+        }
+
         binding.btnScanQr.setOnClickListener {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED
             ) {
                 launchQrScanner()
             } else {
-                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                showCameraDisclosureDialog()
             }
         }
 
@@ -217,8 +235,7 @@ class MainActivity : AppCompatActivity() {
             if (svc.uiState.projectionActive) {
                 svc.stopScreenCapture()
             } else {
-                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+                showScreenShareDisclosureDialog(svc.uiState.pcName)
             }
         }
 
@@ -246,12 +263,86 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun maybePromptNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Session Notification Permission")
+                .setMessage(
+                    "Phone2PC uses notifications only to show when your phone is actively connected to your PC and give you a one-tap Disconnect button.\n\n" +
+                        "We never send ads, spam, or collect any personal data."
+                )
+                .setPositiveButton("Allow") { _, _ ->
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                .setNegativeButton("Not Now", null)
+                .show()
+        }
+    }
+
+    private fun showPrivacyAndPermissionsDialog(firstLaunch: Boolean) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Zero Data Collection & Security Guarantee")
+            .setMessage(
+                "Phone2PC works 100% offline on your own local Wi-Fi network:\n\n" +
+                    "• Zero Data Collected: We do NOT collect, store, or upload your screen, files, keystrokes, clipboard, or any personal data.\n" +
+                    "• No Unauthorized Actions: Every permission is used ONLY for the exact feature you trigger and stops immediately when disconnected.\n" +
+                    "• Encrypted LAN (TLS + SHA-256 Pinning): Traffic between your phone and PC is encrypted end-to-end over Wi-Fi.\n\n" +
+                    "Permissions:\n" +
+                    "• Camera: Scans your PC's QR code only.\n" +
+                    "• Screen Capture: Mirrors screen only to your paired PC.\n" +
+                    "• Accessibility (Optional): Performs taps & typing only when you control your phone from your PC."
+            )
+            .setPositiveButton(if (firstLaunch) "I Understand" else "Close") { _, _ ->
+                if (firstLaunch) {
+                    prefs.edit().putBoolean("seen_privacy_pledge_v1", true).apply()
+                    maybePromptNotificationPermission()
+                }
+            }
+            .setCancelable(!firstLaunch)
+            .show()
+    }
+
+    private fun showCameraDisclosureDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Camera Permission (QR Pairing Only)")
+            .setMessage(
+                "Phone2PC needs Camera access strictly to scan the pairing QR code shown on your PC.\n\n" +
+                    "Photos or video are NEVER saved, recorded, or uploaded anywhere, and no data is collected."
+            )
+            .setPositiveButton("Continue") { _, _ ->
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showScreenShareDisclosureDialog(pcName: String) {
+        val target = pcName.ifBlank { "your paired PC" }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Screen Share Privacy Notice")
+            .setMessage(
+                "Your phone screen will stream ONLY to $target over encrypted local Wi-Fi (TLS).\n\n" +
+                    "We do NOT record, store, or collect any screen data, and sharing stops automatically when you lock your phone or tap Disconnect."
+            )
+            .setPositiveButton("Start Sharing") { _, _ ->
+                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showAccessibilityDisclosureDialog() {
         MaterialAlertDialogBuilder(this)
             .setTitle("Remote Touch Control Disclosure")
             .setMessage(
-                "Phone2PC uses Android's AccessibilityService API solely so your paired PC (over encrypted local Wi-Fi) can perform taps, swipes, navigation actions (Back/Home/Recents), and text input when you interact with your mirrored screen.\n\n" +
-                    "No screen content, passwords, or keystrokes are ever sent outside your local Wi-Fi network or stored."
+                "Phone2PC uses Android's AccessibilityService API solely so your paired PC (over encrypted local Wi-Fi) can perform taps, swipes, navigation actions, and text typing when you control your phone.\n\n" +
+                    "• We NEVER read passwords, monitor other apps, or perform unauthorized actions.\n" +
+                    "• We NEVER collect or send any data outside your local Wi-Fi.\n" +
+                    "• You can pause remote control anytime from the switch inside Phone2PC."
             )
             .setPositiveButton("Open Settings") { _, _ ->
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))

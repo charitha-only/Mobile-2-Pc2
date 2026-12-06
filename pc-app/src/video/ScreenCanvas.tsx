@@ -4,6 +4,7 @@ interface ScreenCanvasProps {
   deviceWidth: number;
   deviceHeight: number;
   projectionActive: boolean;
+  viewOnly?: boolean;
   onTouch: (payload: Record<string, unknown>) => void;
   onTextInput: (payload: Record<string, unknown>) => void;
   onRequestKeyframe: () => void;
@@ -24,6 +25,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
   deviceWidth,
   deviceHeight,
   projectionActive,
+  viewOnly = false,
   onTouch,
   onTextInput,
   onRequestKeyframe,
@@ -219,7 +221,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (viewOnly || e.button !== 0) return;
     e.currentTarget.focus();
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = toNormalized(e);
@@ -276,6 +278,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (viewOnly) return;
     const now = performance.now();
     if (now - wheelLockRef.current < 140) return;
     wheelLockRef.current = now;
@@ -297,6 +300,7 @@ export const ScreenCanvas: React.FC<ScreenCanvasProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (viewOnly) return;
     if (e.ctrlKey && e.key.toLowerCase() === 'v') {
       e.preventDefault();
       window.phone2pc.readPcClipboard().then((txt) => {

@@ -19,6 +19,7 @@ export interface DeviceInfo {
   batteryLevel: number;
   isCharging: boolean;
   accessibilityEnabled: boolean;
+  remoteControlAllowed?: boolean;
   projectionActive: boolean;
   streamMode?: 'h264' | 'jpeg';
   remoteIp?: string;
@@ -136,11 +137,12 @@ export class Phone2PcServer extends EventEmitter {
   private connectedDevice: DeviceInfo | null = null;
   private outgoingFiles = new Map<string, OutgoingFile>();
 
-  // PIN brute-force protection
+  // PIN brute-force protection & auto-rotation
   private failedPinAttempts = 0;
   private pinLockedUntil = 0;
   private wsHeartbeatTimer: NodeJS.Timeout | null = null;
   private outgoingCleanupTimer: NodeJS.Timeout | null = null;
+  private pinRotateTimer: NodeJS.Timeout | null = null;
   private socketAlive = false;
 
   constructor(config: ServerConfig) {
@@ -308,6 +310,13 @@ export class Phone2PcServer extends EventEmitter {
       }
     }, 60_000);
 
+    // Auto-rotate unpaired pairing PIN every 5 minutes so stale QR/PINs expire
+    this.pinRotateTimer = setInterval(() => {
+      if (!this.activeSocket) {
+        this.regeneratePin();
+      }
+    }, 5 * 60 * 1000);
+
     await new Promise<void>((resolve, reject) => {
       const server = this.httpsServer!;
       server.once('error', reject);
@@ -376,6 +385,10 @@ export class Phone2PcServer extends EventEmitter {
     if (this.outgoingCleanupTimer) {
       clearInterval(this.outgoingCleanupTimer);
       this.outgoingCleanupTimer = null;
+    }
+    if (this.pinRotateTimer) {
+      clearInterval(this.pinRotateTimer);
+      this.pinRotateTimer = null;
     }
 
     if (this.activeSocket) {
@@ -485,6 +498,7 @@ export class Phone2PcServer extends EventEmitter {
             batteryLevel: Number(msg.batteryLevel ?? -1),
             isCharging: Boolean(msg.isCharging),
             accessibilityEnabled: Boolean(msg.accessibilityEnabled),
+            remoteControlAllowed: msg.remoteControlAllowed !== undefined ? Boolean(msg.remoteControlAllowed) : true,
             projectionActive: Boolean(msg.projectionActive),
             remoteIp,
           };
@@ -516,6 +530,10 @@ export class Phone2PcServer extends EventEmitter {
                 msg.accessibilityEnabled !== undefined
                   ? Boolean(msg.accessibilityEnabled)
                   : this.connectedDevice.accessibilityEnabled,
+              remoteControlAllowed:
+                msg.remoteControlAllowed !== undefined
+                  ? Boolean(msg.remoteControlAllowed)
+                  : this.connectedDevice.remoteControlAllowed,
               projectionActive:
                 msg.projectionActive !== undefined
                   ? Boolean(msg.projectionActive)
@@ -570,9 +588,12 @@ export class Phone2PcServer extends EventEmitter {
     return true;
   }
 
-  public disconnectDevice(): void {
+  public disconnectDevice(rotatePin = true): void {
     if (this.activeSocket) {
       this.activeSocket.close(1000, 'Disconnected by user');
+    }
+    if (rotatePin) {
+      this.regeneratePin();
     }
   }
 

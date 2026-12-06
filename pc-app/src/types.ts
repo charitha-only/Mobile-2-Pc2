@@ -17,6 +17,7 @@ export interface DeviceInfo {
   batteryLevel: number;
   isCharging: boolean;
   accessibilityEnabled: boolean;
+  remoteControlAllowed?: boolean;
   projectionActive: boolean;
   streamMode?: 'h264' | 'jpeg';
   remoteIp?: string;
